@@ -141,7 +141,24 @@ async function main() {
 
   // Save active streams
   if (results.active.length > 0) {
-    const outFile = 'working-streams.json';
+    let outFile = 'working-streams.json';
+    const saveIdx = args.indexOf('--save');
+    
+    if (saveIdx !== -1 && args[saveIdx + 1]) {
+      outFile = args[saveIdx + 1];
+      if (!outFile.endsWith('.json')) outFile += '.json';
+    } else if (inputFile && !inputFile.startsWith('http')) {
+      // Auto-generate name based on input file
+      const path = require('path');
+      const dir = path.dirname(inputFile);
+      const ext = path.extname(inputFile);
+      const base = path.basename(inputFile, ext);
+      outFile = path.join(dir, `${base}-working${ext || '.json'}`);
+    } else {
+      // Fallback for direct URL input
+      outFile = `working-streams-${Date.now()}.json`;
+    }
+
     fs.writeFileSync(outFile, JSON.stringify(results.active, null, 2), 'utf8');
     console.log(chalk.green(`  💾 Saved working streams to: ${outFile}`));
   }
