@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Stream Checker Player</title>
+  <!-- Shaka Player for DASH/DRM -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/shaka-player/4.7.7/shaka-player.compiled.js"></script>
+  <!-- Hls.js for HLS -->
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+  <style>
+    body { background: #000; color: #fff; margin: 0; display: flex; justify-content: center; align-items: center; height: 100vh; font-family: monospace; }
+    video { max-width: 100%; max-height: 100%; }
+    #log { position: absolute; top: 10px; left: 10px; z-index: 10; color: #0f0; background: rgba(0,0,0,0.8); padding: 10px; border-radius: 5px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="log">Waiting for command...</div>
+  <video id="video" width="640" height="360" autoplay muted></video>
+
+  <script>
+    const video = document.getElementById('video');
+    const logEl = document.getElementById('log');
+    let shakaPlayer = null;
+    let hlsPlayer = null;
+
+    function logMsg(msg) {
+      console.log('[CHECKER]', msg);
+      logEl.innerText = msg;
+    }
+
+    function reportResult(status, details = '') {
+      // We signal Puppeteer by logging a specific JSON string to the console
+      console.log(JSON.stringify({ __checkerResult: true, status, details }));
+    }
+
+    // Called by Puppeteer
+    async function checkStream(url, type, kid, key) {
+      logMsg(`Starting check: ${url}`);
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+
+      // Clean up previous players
+      if (shakaPlayer) { await shakaPlayer.destroy(); shakaPlayer = null; }
+      if (hlsPlayer) { hlsPlayer.destroy(); hlsPlayer = null; }
+
+      // Timeout safety net (15 seconds)
+      const timeoutId = setTimeout(() => {
+        reportResult('error', 'Timeout waiting for playback');
+      }, 15000);
+
+      // Listen for successful playback
+      video.onplaying = () => {
+        if (video.currentTime > 0 || video.readyState >= 3) {
+          clearTimeout(timeoutId);
+          reportResult('success', 'Stream is playing successfully');
+        }
+      };
+
+      video.ontimeupdate = () => {
+        if (video.currentTime > 0) {
+          clearTimeout(timeoutId);
+          reportResult('success', 'Stream is playing successfully');
+          video.ontimeupdate = null; // only trigger once
+        }
+      };
+
+      try {
+        if (type === 'hls' || url.includes('.m3u8')) {
+          await playHls(url);
+        } else if (type === 'dash' || url.includes('.mpd')) {
+          await playDash(url, kid, key);
+        } else {
+          // generic HTML5 video
+          video.src = url;
+          await video.play();
+        }
+      } catch (err) {
+        clearTimeout(timeoutId);
+        reportResult('error', err.message || err.toString());
+      }
+    }
+
+    async function playHls(url) {
+      if (Hls.isSupported()) {
+        hlsPlayer = new Hls({
+          debug: false,
+          enableWorker: true,
+          lowLatencyMode: true,
+        });
+        hlsPlayer.loadSource(url);
+        hlsPlayer.attachMedia(video);
+        hlsPlayer.on(Hls.Events.MANIFEST_PARSED, () => {
+          logMsg('HLS Manifest Parsed, starting playback');
+          video.play().catch(e => logMsg('Play blocked: ' + e));
+        });
+        hlsPlayer.on(Hls.Events.ERROR, (event, data) => {
+          if (data.fatal) {
+            reportResult('error', `HLS Error: ${data.type} - ${data.details}`);
+          }
+        });
+      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        // Native Safari/iOS
+        video.src = url;
+        video.addEventListener('loadedmetadata', () => video.play());
+        video.addEventListener('error', (e) => reportResult('error', `Native Video Error: ${video.error?.message}`));
+      } else {
+        reportResult('error', 'HLS not supported in this browser');
+      }
+    }
+
+    async function playDash(url, kid, key) {
+      shaka.polyfill.installAll();
+      if (!shaka.Player.isBrowserSupported()) {
+        reportResult('error', 'Browser not supported by Shaka Player');
+        return;
+      }
+
+      shakaPlayer = new shaka.Player(video);
+
+      shakaPlayer.addEventListener('error', (event) => {
+        const error = event.detail;
+        let msg = `Shaka Error ${error.code}: ${shaka.util.Error.Category[error.category]}`;
+        // Common Shaka Error Codes
+        if (error.code === 1002) msg = "HTTP 404/403: Stream Not Found or Blocked";
+        if (error.code === 6001) msg = "DRM No License Server";
+        if (error.code === 6007) msg = "DRM Key is Invalid / Decryption Failed";
+        reportResult('error', msg);
+      });
+
+      // Configure ClearKey DRM if provided
+      if (kid && key) {
+        const clearKeys = {};
+        clearKeys[kid] = key;
+        shakaPlayer.configure({
+          drm: {
+            clearKeys: clearKeys
+          }
+        });
+        logMsg(`Configured ClearKey DRM: ${kid}`);
+      }
+
+      logMsg('Loading DASH manifest...');
+      await shakaPlayer.load(url);
+      logMsg('DASH loaded, starting playback');
+      video.play().catch(e => logMsg('Play blocked: ' + e));
+    }
+
+    // Tell Puppeteer we are ready
+    console.log(JSON.stringify({ __checkerReady: true }));
+  </script>
+</body>
+</html>
